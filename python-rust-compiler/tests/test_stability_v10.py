@@ -11,6 +11,7 @@ from pathlib import Path
 from py_rust import __version__
 from py_rust.compiler.cli import main as cli_main
 from py_rust.compiler.driver import CompilerDriver
+from _native_test_utils import sanitizer_flags
 
 
 class TestStabilityV10(unittest.TestCase):
@@ -39,7 +40,7 @@ class TestStabilityV10(unittest.TestCase):
                         "-Wall",
                         "-Wextra",
                         "-Werror=incompatible-pointer-types",
-                        "-fsanitize=address,undefined",
+                        *sanitizer_flags(),
                         str(c_file),
                         "-o",
                         str(bin_file),

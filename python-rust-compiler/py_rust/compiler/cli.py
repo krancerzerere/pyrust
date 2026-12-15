@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import platform
 import shutil
 import sys
@@ -13,6 +14,7 @@ from .. import __version__
 from ..playground.repl import run_repl
 from ..playground.server import serve_playground
 from .cargo import (
+    CargoDependencyCycleError,
     find_cargo_toml,
     load_cargo_manifest,
     resolve_manifest_dependencies,
@@ -142,7 +144,11 @@ def _cmd_cargo(args: argparse.Namespace) -> int:
         return 1
 
     manifest = load_cargo_manifest(manifest_path)
-    extra_crates = resolve_manifest_dependencies(manifest)
+    try:
+        extra_crates = resolve_manifest_dependencies(manifest)
+    except CargoDependencyCycleError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     opt_level = 2 if getattr(args, "release", False) else getattr(args, "opt_level", 1)
     panic_mode = getattr(args, "panic", "unwind")
     driver = CompilerDriver(opt_level=opt_level, panic_mode=panic_mode)
@@ -195,7 +201,8 @@ def _cmd_cargo(args: argparse.Namespace) -> int:
         if subcmd == "build":
             target_dir = manifest.root_dir / "target" / ("release" if getattr(args, "release", False) else "debug")
             target_dir.mkdir(parents=True, exist_ok=True)
-            out_bin = target_dir / target.name
+            executable_name = target.name + (".exe" if os.name == "nt" else "")
+            out_bin = target_dir / executable_name
             res = driver.compile_file(target.path, output_path=out_bin, extra_crates=extra_crates)
             if res.diagnostics.diagnostics:
                 print(res.format_diagnostics(), file=sys.stderr)

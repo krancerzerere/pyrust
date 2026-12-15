@@ -364,7 +364,7 @@ static inline void pyrust_arc_weak_dec(PyRustArcBox* b) {
 #endif
 }
 
-typedef struct { int64_t key; int64_t val; } PyRustKV;
+typedef struct { int64_t key; int64_t val; unsigned char state; } PyRustKV;
 typedef struct { PyRustKV* entries; size_t len; size_t cap; bool str_keys; } PyRustHashMap;
 
 static inline bool pyrust_key_eq(int64_t a, int64_t b, bool is_str) {
@@ -372,48 +372,112 @@ static inline bool pyrust_key_eq(int64_t a, int64_t b, bool is_str) {
     return strcmp((const char*)(uintptr_t)a, (const char*)(uintptr_t)b) == 0;
 }
 
+static inline uint64_t pyrust_hashmap_hash(int64_t key, bool is_str) {
+    uint64_t hash = UINT64_C(1469598103934665603);
+    if (is_str) {
+        const unsigned char* text = (const unsigned char*)(uintptr_t)key;
+        if (!text) return hash;
+        while (*text) { hash ^= (uint64_t)*text++; hash *= UINT64_C(1099511628211); }
+        return hash;
+    }
+    hash = (uint64_t)key;
+    hash ^= hash >> 30; hash *= UINT64_C(0xbf58476d1ce4e5b9);
+    hash ^= hash >> 27; hash *= UINT64_C(0x94d049bb133111eb);
+    hash ^= hash >> 31;
+    return hash;
+}
+
+static inline size_t pyrust_hashmap_find(const PyRustHashMap* m, int64_t key, bool* found) {
+    *found = false;
+    if (!m->entries || m->cap == 0) return 0;
+    size_t index = (size_t)(pyrust_hashmap_hash(key, m->str_keys) & (uint64_t)(m->cap - 1));
+    size_t deleted = m->cap;
+    for (size_t probe = 0; probe < m->cap; probe++) {
+        unsigned char state = m->entries[index].state;
+        if (state == 0) return deleted < m->cap ? deleted : index;
+        if (state == 2) {
+            if (deleted == m->cap) deleted = index;
+        } else if (pyrust_key_eq(m->entries[index].key, key, m->str_keys)) {
+            *found = true;
+            return index;
+        }
+        index = (index + 1) & (m->cap - 1);
+    }
+    return deleted;
+}
+
+static inline bool pyrust_hashmap_resize(PyRustHashMap* m, size_t new_cap) {
+    PyRustKV* entries = (PyRustKV*)calloc(new_cap, sizeof(PyRustKV));
+    if (!entries) return false;
+    PyRustKV* old_entries = m->entries;
+    size_t old_cap = m->cap;
+    m->entries = entries;
+    m->cap = new_cap;
+    m->len = 0;
+    for (size_t i = 0; old_entries && i < old_cap; i++) {
+        if (old_entries[i].state != 1) continue;
+        size_t index = (size_t)(pyrust_hashmap_hash(old_entries[i].key, m->str_keys) & (uint64_t)(new_cap - 1));
+        while (entries[index].state == 1) index = (index + 1) & (new_cap - 1);
+        entries[index] = old_entries[i];
+        m->len++;
+    }
+    free(old_entries);
+    return true;
+}
+
 static inline PyRustHashMap pyrust_hashmap_new_impl(bool str_keys) {
     PyRustHashMap m;
     m.cap = 16; m.len = 0; m.str_keys = str_keys;
-    m.entries = (PyRustKV*)malloc(m.cap * sizeof(PyRustKV));
+    m.entries = (PyRustKV*)calloc(m.cap, sizeof(PyRustKV));
     return m;
 }
 static inline PyRustHashMap pyrust_hashmap_new(void) { return pyrust_hashmap_new_impl(false); }
 static inline PyRustHashMap pyrust_hashmap_new_str(void) { return pyrust_hashmap_new_impl(true); }
 
 static inline void pyrust_hashmap_insert(PyRustHashMap* m, int64_t k, int64_t v) {
-    for (size_t i = 0; i < m->len; i++) {
-        if (pyrust_key_eq(m->entries[i].key, k, m->str_keys)) { m->entries[i].val = v; return; }
+    if (!m->entries || (m->len + 1) * 10 >= m->cap * 7) {
+        size_t new_cap = m->cap ? m->cap * 2 : 16;
+        if (!pyrust_hashmap_resize(m, new_cap)) return;
     }
-    if (m->len >= m->cap) {
-        m->cap *= 2;
-        m->entries = (PyRustKV*)realloc(m->entries, m->cap * sizeof(PyRustKV));
+    bool found = false;
+    size_t index = pyrust_hashmap_find(m, k, &found);
+    if (index >= m->cap) {
+        if (!pyrust_hashmap_resize(m, m->cap * 2)) return;
+        index = pyrust_hashmap_find(m, k, &found);
     }
-    m->entries[m->len++] = (PyRustKV){k, v};
+    if (index >= m->cap) return;
+    if (found) {
+        m->entries[index].val = v;
+        return;
+    }
+    m->entries[index].key = k;
+    m->entries[index].val = v;
+    m->entries[index].state = 1;
+    m->len++;
 }
 
 static inline bool pyrust_hashmap_contains(const PyRustHashMap* m, int64_t k) {
-    for (size_t i = 0; i < m->len; i++) if (pyrust_key_eq(m->entries[i].key, k, m->str_keys)) return true;
-    return false;
+    bool found = false;
+    (void)pyrust_hashmap_find(m, k, &found);
+    return found;
 }
 
 static inline int64_t pyrust_hashmap_get_raw(const PyRustHashMap* m, int64_t k, bool* found) {
-    for (size_t i = 0; i < m->len; i++) {
-        if (pyrust_key_eq(m->entries[i].key, k, m->str_keys)) { *found = true; return m->entries[i].val; }
-    }
-    *found = false;
-    return 0;
+    size_t index = pyrust_hashmap_find(m, k, found);
+    return *found ? m->entries[index].val : 0;
 }
 
 static inline bool pyrust_hashmap_remove_raw(PyRustHashMap* m, int64_t k, int64_t* out) {
-    for (size_t i = 0; i < m->len; i++) {
-        if (pyrust_key_eq(m->entries[i].key, k, m->str_keys)) {
-            *out = m->entries[i].val;
-            m->entries[i] = m->entries[--m->len];
-            return true;
-        }
-    }
-    return false;
+    bool found = false;
+    size_t index = pyrust_hashmap_find(m, k, &found);
+    if (!found) return false;
+    *out = m->entries[index].val;
+    if (m->str_keys) free((void*)(uintptr_t)m->entries[index].key);
+    m->entries[index].key = 0;
+    m->entries[index].val = 0;
+    m->entries[index].state = 2;
+    m->len--;
+    return true;
 }
 
 typedef struct { int64_t* items; size_t len; size_t cap; bool str_items; } PyRustHashSet;
@@ -1159,7 +1223,8 @@ class CCodeGenerator:
         elif isinstance(ty, HashMapType):
             lines.append("    if (p->entries) {")
             if self._needs_drop(ty.key) or self._needs_drop(ty.value):
-                lines.append("        for (size_t _i = 0; _i < p->len; _i++) {")
+                lines.append("        for (size_t _i = 0; _i < p->cap; _i++) {")
+                lines.append("            if (p->entries[_i].state != 1) continue;")
                 if self._needs_drop(ty.key):
                     kc = self._c_type(ty.key)
                     kcast = f"({kc})(uintptr_t)p->entries[_i].key" if kc.endswith("*") else f"({kc})p->entries[_i].key"
@@ -1284,6 +1349,18 @@ class CCodeGenerator:
         for pn, pt in fn.params:
             self._cur_locals[pn] = pt
         is_main = fn.name == "main"
+        has_catch_unwind = self.panic_mode == "unwind" and any(
+            isinstance(ins, IRCall)
+            and ins.func_name in ("__catch_unwind", "__catch_unwind_closure")
+            for bb in fn.blocks
+            for ins in bb.instrs
+        )
+        addressed_locals = {
+            ins.var_name
+            for bb in fn.blocks
+            for ins in bb.instrs
+            if isinstance(ins, IRAddrOf)
+        }
         lines = [self._fn_signature(fn) + " {"]
         param_names = {self._sanitize(pn) for pn, _ in fn.params}
         # Declare locals
@@ -1333,6 +1410,9 @@ class CCodeGenerator:
                 lines.append(f"    {ct} {sname} = {{0}}; (void){sname};")
             else:
                 vol = "volatile " if (self.panic_mode == "unwind" and (sname.startswith("__drop_") or sname.startswith("__tdrop_"))) else ""
+                if has_catch_unwind and lname not in addressed_locals and isinstance(lty, PrimitiveType):
+                    # C makes modified non-volatile locals indeterminate after longjmp.
+                    vol = "volatile "
                 lines.append(f"    {vol}{ct} {sname} = 0; (void){sname};")
 
         self._has_unwind_frame = (self.panic_mode == "unwind")
@@ -1890,8 +1970,20 @@ class CCodeGenerator:
                         f"    {{ {acc_c} _acc = {init_v}; for (size_t _i = 0; _i < {v_val}.len; _i++) {{ {elem_c} _x = {elem_cast}; _acc = (({acc_c}(*)(void*, {acc_c}, {elem_c})){cl}.fn)({cl}.env, _acc, _x); }} {d} = _acc; pyrust_closure_drop(&{cl}); }}"
                     ]
             if isinstance(ins.rec_ty, HashMapType):
+                def key_arg(index: int) -> str:
+                    name = self._sanitize(ins.args[index])
+                    arg_ty = ins.arg_tys[index] if index < len(ins.arg_tys) else None
+                    actual_ty = self._cur_locals.get(ins.args[index])
+                    if (
+                        isinstance(arg_ty, RefType)
+                        and isinstance(actual_ty, RefType)
+                        and arg_ty.inner not in (STRING, STR)
+                    ):
+                        return f"(*{name})"
+                    return name
+
                 if ins.method == "insert" and len(ins.args) >= 2:
-                    k = self._sanitize(ins.args[0])
+                    k = key_arg(0)
                     v = self._sanitize(ins.args[1])
                     out_l = []
                     if ins.rec_ty.key == STRING:
@@ -1905,13 +1997,13 @@ class CCodeGenerator:
                         out_l.append(f"    pyrust_hashmap_insert(&{rec}, (int64_t){k}, (int64_t){v});")
                     return out_l
                 if ins.method == "get" and ins.dest and ins.args:
-                    k = self._sanitize(ins.args[0])
+                    k = key_arg(0)
                     d = self._sanitize(ins.dest)
                     return [f"    {{ bool _f=false; int64_t _v=pyrust_hashmap_get_raw(&{rec}, (int64_t){k}, &_f); {d}.tag = _f ? 1 : 0; {d}.val = ({self._c_type(ins.rec_ty.value)})_v; }}"]
                 if ins.method == "contains_key" and ins.dest and ins.args:
-                    return [f"    {self._sanitize(ins.dest)} = pyrust_hashmap_contains(&{rec}, (int64_t){self._sanitize(ins.args[0])});"]
+                    return [f"    {self._sanitize(ins.dest)} = pyrust_hashmap_contains(&{rec}, (int64_t){key_arg(0)});"]
                 if ins.method == "remove" and ins.args:
-                    k = self._sanitize(ins.args[0])
+                    k = key_arg(0)
                     if ins.dest:
                         d = self._sanitize(ins.dest)
                         return [f"    {{ int64_t _v=0; bool _f=pyrust_hashmap_remove_raw(&{rec}, (int64_t){k}, &_v); {d}.tag = _f ? 1 : 0; {d}.val = ({self._c_type(ins.rec_ty.value)})_v; }}"]
@@ -2195,8 +2287,10 @@ class CCodeGenerator:
             return "%u", var
         if ty in (U64, USIZE):
             return "%llu", f"(unsigned long long){var}"
-        if ty in (F32, F64):
+        if ty == F32:
             return "%g", var
+        if ty == F64:
+            return "%.17g", var
         if ty == STRING or ty == STR or (isinstance(ty, RefType) and ty.inner == STR):
             return "%s", var
         return "%lld", f"(long long){var}"

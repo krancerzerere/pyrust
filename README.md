@@ -211,17 +211,24 @@ For more examples and command details, see the [language guide](python-rust-comp
 
 ## Tests
 
-Run the full Python test suite:
+Install the optional test tools and run the complete suite with pytest:
 
 ```powershell
 cd python-rust-compiler
+python -m pip install -e ".[test]"
+python -m pytest
+```
+
+The tests also work with the standard-library unittest runner:
+
+```powershell
 python -m unittest discover -s tests -v
 ```
 
 Run a focused test module:
 
 ```powershell
-python -m unittest tests.test_parser -v
+python -m pytest tests/test_core_conformance.py -v
 ```
 
 ## Compatibility and Limitations

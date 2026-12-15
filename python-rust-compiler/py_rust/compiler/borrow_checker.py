@@ -103,6 +103,7 @@ class BorrowChecker:
         self.tc = type_checker
         self.diagnostics = diagnostics if diagnostics is not None else type_checker.diagnostics
         self._scopes: List[Dict[str, VarState]] = []
+        self._borrowed_names_by_scope: List[Set[str]] = []
         self._scope_depth = 0
 
     def check_crate(self, crate: Crate) -> None:
@@ -247,9 +248,11 @@ class BorrowChecker:
     def _push_scope(self) -> None:
         self._scope_depth += 1
         self._scopes.append({})
+        self._borrowed_names_by_scope.append(set())
 
     def _pop_scope(self) -> None:
         ended = self._scopes.pop()
+        self._borrowed_names_by_scope.pop()
         for var_name in ended:
             self._release_borrows_held_by(var_name)
         self._scope_depth -= 1
@@ -306,6 +309,10 @@ class BorrowChecker:
             decl_span=span,
             borrowed_from=borrowed_from,
         )
+        if borrowed_from is None:
+            self._borrowed_names_by_scope[-1].discard(name)
+        else:
+            self._borrowed_names_by_scope[-1].add(name)
 
     def _lookup(self, name: str) -> Optional[VarState]:
         for scope in reversed(self._scopes):
@@ -351,6 +358,7 @@ class BorrowChecker:
 
     def _check_fn_body(self, fn: FnDef) -> None:
         self._scopes = []
+        self._borrowed_names_by_scope = []
         self._scope_depth = 0
         self._push_scope()
         for p in fn.params:
@@ -377,20 +385,27 @@ class BorrowChecker:
     def _check_block(self, block: BlockExpr, is_fn_root: bool = False) -> None:
         self._push_scope()
         stmts = block.stmts
+        last_use: Dict[str, int] = {}
         for i, stmt in enumerate(stmts):
-            future_uses: Set[str] = set()
-            for rem in stmts[i + 1 :]:
-                future_uses |= self._collect_used_vars(rem)
-            if block.tail_expr is not None:
-                future_uses |= self._collect_used_vars(block.tail_expr)
+            for name in self._collect_used_vars(stmt):
+                last_use[name] = i
+        if block.tail_expr is not None:
+            for name in self._collect_used_vars(block.tail_expr):
+                last_use[name] = len(stmts)
 
+        for i, stmt in enumerate(stmts):
             self._check_stmt(stmt)
             self._release_temp_borrows()
 
             # NLL: release borrows held by reference variables that are dead after this statement
-            for scope in self._scopes:
-                for vname, vst in list(scope.items()):
-                    if vst.borrowed_from is not None and vname not in future_uses:
+            for scope, borrowed_names in zip(self._scopes, self._borrowed_names_by_scope):
+                for vname in tuple(borrowed_names):
+                    vst = scope.get(vname)
+                    if (
+                        vst is not None
+                        and vst.borrowed_from is not None
+                        and last_use.get(vname, -1) <= i
+                    ):
                         if not self.tc._type_implements_trait(vst.ty, "Drop"):
                             self._release_borrows_held_by(vname)
 

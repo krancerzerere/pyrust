@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from py_rust.compiler.driver import CompilerDriver
+from _native_test_utils import sanitizer_flags
 
 
 class TestStdlibV3(unittest.TestCase):
@@ -27,7 +28,7 @@ class TestStdlibV3(unittest.TestCase):
             bin_file = Path(td) / "prog"
             c_file.write_text(res_c.c_source)
             g = subprocess.run(
-                ["gcc", "-std=c99", "-Wall", "-Wextra", "-fsanitize=address,undefined", str(c_file), "-lm", "-o", str(bin_file)],
+                ["gcc", "-std=c99", "-Wall", "-Wextra", *sanitizer_flags(), str(c_file), "-lm", "-o", str(bin_file)],
                 capture_output=True, text=True,
             )
             self.assertEqual(g.returncode, 0, g.stderr)

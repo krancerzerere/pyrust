@@ -49,6 +49,40 @@ class TestDifferentialBackends(unittest.TestCase):
         """
         self._assert_parity(src, "has2=true v1=10 mlen=1 a1=true a2=false has7=true\n")
 
+    def test_hashmap_borrowed_key_lookup_parity(self):
+        src = """
+        fn main() {
+            let mut values: HashMap<i32, i32> = HashMap::new();
+            values.insert(7, 42);
+            let key = 7;
+            println!("found={}", values.contains_key(&key));
+        }
+        """
+        self._assert_parity(src, "found=true\n")
+
+    def test_hashmap_string_key_remove_and_reinsert_parity(self):
+        src = """
+        fn main() {
+            let mut values: HashMap<String, i32> = HashMap::new();
+            values.insert(String::from("first"), 1);
+            values.insert(String::from("second"), 2);
+            values.remove("first");
+            values.insert(String::from("first"), 3);
+            println!("len={} first={} second={}", values.len(), values.get("first").unwrap_or(0), values.get("second").unwrap_or(0));
+        }
+        """
+        self._assert_parity(src, "len=2 first=3 second=2\n")
+
+    def test_float_display_precision_parity(self):
+        src = """
+        fn main() {
+            let left: f64 = 0.1;
+            let right: f64 = 0.2;
+            println!("{}", left + right);
+        }
+        """
+        self._assert_parity(src, "0.30000000000000004\n")
+
     def test_iterator_chains_parity(self):
         src = """
         fn main() {

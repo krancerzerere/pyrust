@@ -673,6 +673,12 @@ class IRInterpreter:
             return self._exec_fn(self.functions[target], args)
         raise RuntimeError(f"undefined function `{target}`")
 
+    @staticmethod
+    def _value_from_ref(value: Any) -> Any:
+        while isinstance(value, RefCell):
+            value = value.get()
+        return value
+
     def _call_method(self, rec: Any, method: str, args: List[Any]) -> Any:
         if isinstance(rec, DynObj):
             if method == "clone":
@@ -773,17 +779,17 @@ class IRInterpreter:
                 return acc
         if isinstance(rec, dict):
             if method == "insert" and len(args) >= 2:
-                k, v = args[0], args[1]
+                k, v = self._value_from_ref(args[0]), args[1]
                 prev = EnumVal("Option", "Some", 1, [rec[k]]) if k in rec else EnumVal("Option", "None", 0, [])
                 rec[k] = v
                 return prev
             if method == "get" and args:
-                k = args[0]
+                k = self._value_from_ref(args[0])
                 return EnumVal("Option", "Some", 1, [rec[k]]) if k in rec else EnumVal("Option", "None", 0, [])
             if method == "contains_key" and args:
-                return args[0] in rec
+                return self._value_from_ref(args[0]) in rec
             if method == "remove" and args:
-                k = args[0]
+                k = self._value_from_ref(args[0])
                 if k in rec:
                     return EnumVal("Option", "Some", 1, [rec.pop(k)])
                 return EnumVal("Option", "None", 0, [])
@@ -793,11 +799,12 @@ class IRInterpreter:
                 return len(rec) == 0
         if isinstance(rec, set):
             if method == "insert" and args:
-                added = args[0] not in rec
-                rec.add(args[0])
+                value = self._value_from_ref(args[0])
+                added = value not in rec
+                rec.add(value)
                 return added
             if method == "contains" and args:
-                return args[0] in rec
+                return self._value_from_ref(args[0]) in rec
             if method == "remove" and args:
                 existed = args[0] in rec
                 rec.discard(args[0])

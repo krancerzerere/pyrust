@@ -47,6 +47,10 @@ class CargoManifest:
         return self.package_name.replace("-", "_")
 
 
+class CargoDependencyCycleError(ValueError):
+    pass
+
+
 def find_cargo_toml(start: Optional[Path] = None) -> Optional[Path]:
     cur = (start or Path.cwd()).resolve()
     if cur.is_file() and cur.name == "Cargo.toml":
@@ -191,6 +195,7 @@ def load_crate_from_file(
     diagnostics: DiagnosticBag,
     sources: Dict[str, str],
     extra_crates: Optional[Dict[str, Path]] = None,
+    dependency_stack: Optional[Tuple[Path, ...]] = None,
 ) -> Optional[Crate]:
     entry_path = entry_path.resolve()
     if not entry_path.is_file():
@@ -221,7 +226,28 @@ def load_crate_from_file(
         for dep_name, dep_entry in extra_crates.items():
             if dep_name in existing_mods:
                 continue
-            dep_crate = load_crate_from_file(dep_entry, diagnostics, sources, extra_crates=None)
+            resolved_dep_entry = dep_entry.resolve()
+            stack = dependency_stack or (entry_path,)
+            if resolved_dep_entry in stack:
+                chain = " -> ".join(path.parent.name for path in (*stack, resolved_dep_entry))
+                diagnostics.error(
+                    f"cyclic path dependency: {chain}",
+                    SYNTHETIC_SPAN,
+                    code="E0463",
+                )
+                continue
+            dep_manifest_path = _manifest_path_for_entry(resolved_dep_entry)
+            nested_dependencies: Dict[str, Path] = {}
+            if dep_manifest_path is not None:
+                dep_manifest = load_cargo_manifest(dep_manifest_path)
+                nested_dependencies = _direct_dependency_entrypoints(dep_manifest)
+            dep_crate = load_crate_from_file(
+                resolved_dep_entry,
+                diagnostics,
+                sources,
+                extra_crates=nested_dependencies,
+                dependency_stack=(*stack, resolved_dep_entry),
+            )
             if dep_crate is not None:
                 injected.append(
                     ModDef(
@@ -237,29 +263,65 @@ def load_crate_from_file(
     return crate
 
 
+def _manifest_path_for_dependency(dep_dir: Path) -> Optional[Path]:
+    path = dep_dir / "Cargo.toml" if dep_dir.is_dir() else dep_dir
+    return path.resolve() if path.is_file() else None
+
+
+def _manifest_path_for_entry(entry_path: Path) -> Optional[Path]:
+    current = entry_path.parent
+    while True:
+        candidate = current / "Cargo.toml"
+        if candidate.is_file():
+            return candidate.resolve()
+        if current.parent == current:
+            return None
+        current = current.parent
+
+
+def _direct_dependency_entrypoints(manifest: CargoManifest) -> Dict[str, Path]:
+    direct: Dict[str, Path] = {}
+    for dep_name, dep_dir in manifest.dependencies.items():
+        dep_manifest_path = _manifest_path_for_dependency(dep_dir)
+        if dep_manifest_path is not None:
+            dep_manifest = load_cargo_manifest(dep_manifest_path)
+            if dep_manifest.lib is not None and dep_manifest.lib.path.is_file():
+                direct[dep_name] = dep_manifest.lib.path
+        elif (dep_dir / "src" / "lib.rs").is_file():
+            direct[dep_name] = (dep_dir / "src" / "lib.rs").resolve()
+    return direct
+
+
+def _check_dependency_cycles(manifest: CargoManifest) -> None:
+    def visit(current: CargoManifest, path_stack: List[Path], name_stack: List[str], visited: Set[Path]) -> None:
+        for dep_name, dep_dir in current.dependencies.items():
+            dep_manifest_path = _manifest_path_for_dependency(dep_dir)
+            if dep_manifest_path is None:
+                continue
+            dependency = load_cargo_manifest(dep_manifest_path)
+            dep_root = dependency.root_dir.resolve()
+            if dep_root in path_stack:
+                cycle_start = path_stack.index(dep_root)
+                chain = name_stack[cycle_start:] + [dependency.package_name]
+                raise CargoDependencyCycleError(
+                    "dependency cycle: " + " -> ".join(chain)
+                )
+            if dep_root in visited:
+                continue
+            visit(dependency, [*path_stack, dep_root], [*name_stack, dependency.package_name], visited)
+            visited.add(dep_root)
+
+    root = manifest.root_dir.resolve()
+    visit(manifest, [root], [manifest.package_name], {root})
+
+
 def resolve_manifest_dependencies(manifest: CargoManifest) -> Dict[str, Path]:
-    """Collect library and path dependency entry points as {crate_name: lib_rs_path}."""
+    """Return this package's library and direct path dependency entry points."""
+    _check_dependency_cycles(manifest)
     extra: Dict[str, Path] = {}
     if manifest.lib is not None and manifest.lib.path.is_file():
         extra[manifest.lib.name] = manifest.lib.path
-
-    queue = list(manifest.dependencies.items())
-    seen: Set[Path] = set()
-    while queue:
-        dep_name, dep_dir = queue.pop(0)
-        if dep_dir in seen:
-            continue
-        seen.add(dep_dir)
-        dep_manifest_path = dep_dir / "Cargo.toml" if dep_dir.is_dir() else dep_dir
-        if dep_manifest_path.is_file():
-            dep_m = load_cargo_manifest(dep_manifest_path)
-            if dep_m.lib is not None and dep_m.lib.path.is_file():
-                extra[dep_name] = dep_m.lib.path
-            for sub_name, sub_dir in dep_m.dependencies.items():
-                if sub_dir not in seen:
-                    queue.append((sub_name, sub_dir))
-        elif (dep_dir / "src" / "lib.rs").is_file():
-            extra[dep_name] = (dep_dir / "src" / "lib.rs").resolve()
+    extra.update(_direct_dependency_entrypoints(manifest))
     return extra
 
 
@@ -301,6 +363,7 @@ class TestSuiteResult:
     success: bool
     results: List[TestCaseResult] = field(default_factory=list)
     diagnostics_text: str = ""
+    outputs: Dict[str, str] = field(default_factory=dict)
 
     @property
     def passed_count(self) -> int:
@@ -353,8 +416,10 @@ def run_crate_tests(
     opt.optimize(ir_mod)
 
     results: List[TestCaseResult] = []
+    outputs: Dict[str, str] = {}
 
     if backend in ("interp", "both"):
+        interpreter_output: List[str] = []
         for disp, ir_name, should_panic in tests:
             buf = io.StringIO()
             interp = IRInterpreter(ir_mod, stdout=buf, panic_mode=panic_mode)
@@ -371,6 +436,8 @@ def run_crate_tests(
                     results.append(TestCaseResult(disp, False, "interp", f"panicked: {exc}"))
             except Exception as exc:
                 results.append(TestCaseResult(disp, False, "interp", f"error: {exc}"))
+            interpreter_output.append(buf.getvalue())
+        outputs["interp"] = "".join(interpreter_output)
 
     if backend in ("native", "both"):
         # Build a C99 test runner binary that executes each test inside PyRustUnwindFrame
@@ -414,6 +481,7 @@ def run_crate_tests(
             if not ok:
                 return TestSuiteResult(False, results=results, diagnostics_text=f"native C test compilation failed: {err}")
             proc = subprocess.run([str(bin_path)], capture_output=True, text=True)
+            outputs["native"] = proc.stdout
             parsed_native: Dict[str, Tuple[bool, str]] = {}
             for line in proc.stdout.splitlines():
                 if line.startswith("PYRUST_TEST_PASS "):
@@ -433,4 +501,4 @@ def run_crate_tests(
                     results.append(TestCaseResult(disp, False, "native", f"did not report status (exit {proc.returncode})"))
 
     all_ok = all(r.passed for r in results)
-    return TestSuiteResult(all_ok, results=results)
+    return TestSuiteResult(all_ok, results=results, outputs=outputs)

@@ -789,6 +789,12 @@ class TypeChecker:
             if len(segs) == 2 and segs[0] in self.enum_defs:
                 _, et = self.enum_defs[segs[0]]
                 return et
+            symbol = self.resolver.resolutions.get(id(expr))
+            if symbol is not None and symbol.kind == "fn":
+                resolved_name = "::".join((*symbol.module_path[1:], symbol.name))
+                sig = self.fn_sigs.get(resolved_name)
+                if sig is not None:
+                    return FnType(tuple(pt for _, pt in sig.params), sig.ret_type)
             full = "::".join(segs)
             if full in self.fn_sigs:
                 sig = self.fn_sigs[full]

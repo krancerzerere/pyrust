@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 from .ast_nodes import (
     ArrayExpr,
@@ -72,7 +72,7 @@ from .ast_nodes import (
     UseDecl,
     WhileExpr,
 )
-from .diagnostics import DiagnosticBag, Span
+from .diagnostics import SYNTHETIC_SPAN, DiagnosticBag, Span
 from .types import PRIMITIVE_MAP
 
 
@@ -146,6 +146,7 @@ class NameResolver:
         self.enums: Dict[str, EnumDef] = {}
         self.functions: Dict[str, FnDef] = {}
         self.impls: List[ImplBlock] = []
+        self.external_crate_roots: Set[Tuple[str, ...]] = set()
         self._loop_depth = 0
         self._fn_depth = 0
         self.sync_weak_imported = False
@@ -210,6 +211,8 @@ class NameResolver:
                 sym = Symbol(item.name, "mod", item.span, item, item.is_pub, module_path=mod_path)
                 scope.define_type(sym)
                 scope.define_value(sym)
+                if item.span == SYNTHETIC_SPAN:
+                    self.external_crate_roots.add(mod_path + (item.name,))
                 if item.items is not None:
                     self._collect_items(item.items, sub_scope, mod_path + (item.name,))
             elif isinstance(item, ImplBlock):
@@ -523,7 +526,14 @@ class NameResolver:
         elif isinstance(expr, PathExpr):
             # Could be `Mod::fn`, `Enum::Variant`, `Struct::assoc_fn`, `Vec::new`
             head = expr.segments[0].name
-            if head not in self.BUILTIN_TYPES and head not in self.BUILTIN_VALUES and head != "std":
+            path_symbol, is_module_path = self._resolve_module_path(
+                [segment.name for segment in expr.segments], scope
+            )
+            if path_symbol is not None:
+                self.resolutions[id(expr)] = path_symbol
+            elif is_module_path:
+                pass
+            elif head not in self.BUILTIN_TYPES and head not in self.BUILTIN_VALUES and head != "std":
                 # Check module or type or value
                 sym = scope.lookup_type(head) or scope.lookup_value(head)
                 if sym is None:
@@ -618,13 +628,23 @@ class NameResolver:
             self._resolve_expr(expr.count, scope)
         elif isinstance(expr, StructInitExpr):
             head = expr.path[-1]
-            sym = scope.lookup_type(head)
+            sym, is_module_path = self._resolve_module_path(expr.path, scope)
+            if sym is None and not is_module_path:
+                sym = scope.lookup_type(head)
             if sym is None:
                 self.diagnostics.error(
                     f"cannot find struct `{head}` in this scope",
                     expr.span,
                     code="E0422",
                 )
+            elif sym.kind != "struct":
+                self.diagnostics.error(
+                    f"`{head}` does not name a struct",
+                    expr.span,
+                    code="E0422",
+                )
+            else:
+                self.resolutions[id(expr)] = sym
             for f in expr.fields:
                 if f.value is not None:
                     self._resolve_expr(f.value, scope)
@@ -653,6 +673,7 @@ class NameResolver:
             self._fn_depth -= 1
         elif isinstance(expr, AwaitExpr):
             self._resolve_expr(expr.expr, scope)
+
         elif isinstance(expr, ClosureExpr):
             c_scope = Scope(parent=scope, kind="fn")
             for p in expr.params:
@@ -669,3 +690,127 @@ class NameResolver:
                 self.diagnostics.error(f"cannot find macro `{expr.name}!` in this scope", expr.span)
             for a in expr.args:
                 self._resolve_expr(a, scope)
+
+    def _current_module_scope(self, scope: Scope) -> Scope:
+        current = scope
+        while current.parent is not None and current.kind != "mod":
+            current = current.parent
+        return current
+
+    def _module_path(self, scope: Scope) -> Tuple[str, ...]:
+        parts: List[str] = []
+        current: Optional[Scope] = scope
+        while current is not None and current.kind == "mod":
+            if current.name != "crate":
+                parts.append(current.name)
+            current = current.parent
+        return ("crate", *reversed(parts))
+
+    @staticmethod
+    def _symbol_is_accessible(symbol: Symbol, source_path: Tuple[str, ...]) -> bool:
+        return symbol.is_pub or source_path[: len(symbol.module_path)] == symbol.module_path
+
+    def _resolve_module_path(
+        self,
+        names: List[str],
+        scope: Scope,
+    ) -> Tuple[Optional[Symbol], bool]:
+        if not names:
+            return None, False
+
+        source_module = self._current_module_scope(scope)
+        source_path = self._module_path(source_module)
+        head = names[0]
+        index = 0
+        current: Optional[Scope] = None
+
+        if head == "crate":
+            current = self.root_scope
+            crate_roots = [
+                path for path in self.external_crate_roots if source_path[: len(path)] == path
+            ]
+            if crate_roots:
+                current = self._scope_for_module_path(max(crate_roots, key=len)) or current
+            index = 1
+        elif head == "self":
+            current = source_module
+            index = 1
+        elif head == "super":
+            current = source_module.parent
+            index = 1
+            if current is None:
+                self.diagnostics.error(
+                    "`super` can only be used in a module",
+                    SYNTHETIC_SPAN,
+                    code="E0433",
+                )
+                return None, True
+
+        else:
+            cursor: Optional[Scope] = scope
+            while cursor is not None:
+                candidate = cursor.submodules.get(head)
+                if candidate is not None:
+                    current = candidate
+                    index = 1
+                    module_symbol = cursor.types.get(head) or cursor.values.get(head)
+                    if module_symbol is not None and not self._symbol_is_accessible(module_symbol, source_path):
+                        self.diagnostics.error(
+                            f"module `{head}` is private",
+                            module_symbol.span,
+                            code="E0603",
+                        )
+                        return None, True
+
+                    break
+                cursor = cursor.parent
+            if current is None:
+                return None, False
+
+        if index >= len(names):
+            return None, True
+
+        for path_index, name in enumerate(names[index:], start=index):
+            is_last = path_index == len(names) - 1
+            symbol = current.values.get(name) or current.types.get(name)
+            child_scope = current.submodules.get(name)
+
+            if is_last:
+                if child_scope is not None:
+                    symbol = current.types.get(name) or current.values.get(name)
+                if symbol is None:
+                    self.diagnostics.error(
+                        f"cannot find `{name}` in module `{current.name}`",
+                        SYNTHETIC_SPAN,
+                        code="E0433",
+                    )
+                    return None, True
+                if not self._symbol_is_accessible(symbol, source_path):
+                    self.diagnostics.error(
+                        f"{symbol.kind} `{name}` is private",
+                        symbol.span,
+                        code="E0603",
+                    )
+                    return None, True
+                return symbol, True
+
+            if child_scope is None:
+                return None, True
+            if symbol is not None and not self._symbol_is_accessible(symbol, source_path):
+                self.diagnostics.error(
+                    f"module `{name}` is private",
+                    symbol.span,
+                    code="E0603",
+                )
+                return None, True
+            current = child_scope
+
+        return None, True
+
+    def _scope_for_module_path(self, path: Tuple[str, ...]) -> Optional[Scope]:
+        current = self.root_scope
+        for name in path[1:]:
+            current = current.submodules.get(name)
+            if current is None:
+                return None
+        return current

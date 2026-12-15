@@ -26,7 +26,12 @@ class TestRustcDifferential(unittest.TestCase):
             run = subprocess.run([str(bin_file)], capture_output=True, text=True)
             return True, run.stdout, run.returncode, ""
 
-    def _assert_3way_valid(self, src: str, unordered_lines: bool = False) -> None:
+    def _assert_3way_valid(
+        self,
+        src: str,
+        unordered_lines: bool = False,
+        expected_output: str | None = None,
+    ) -> None:
         # 1. PyRust IR VM
         res_vm, out_vm, rc_vm = self.driver.run_interp(src)
         self.assertFalse(res_vm.diagnostics.has_errors, f"PyRust VM compile error: {res_vm.diagnostics.format_all()}")
@@ -45,6 +50,8 @@ class TestRustcDifferential(unittest.TestCase):
         else:
             self.assertEqual(out_vm, out_rs)
             self.assertEqual(out_c, out_rs)
+        if expected_output is not None:
+            self.assertEqual(out_vm, expected_output)
 
     def _assert_both_reject(self, src: str, expected_code_prefix: str = "E") -> None:
         res = self.driver.check(src)
@@ -376,6 +383,129 @@ fn main() {
 }
 """
         self._assert_3way_valid(src)
+
+    def test_valid_partial_move_and_mutable_reborrow_nll(self) -> None:
+        src = """
+struct Record { name: String, age: i32 }
+
+fn main() {
+    let record = Record { name: String::from("Ada"), age: 37 };
+    let name = record.name;
+    println!("{} {}", name, record.age);
+
+    let mut value = 1;
+    let reference = &mut value;
+    let reborrow = &mut *reference;
+    *reborrow = 2;
+    *reference += 1;
+    println!("{}", value);
+}
+"""
+        self._assert_3way_valid(src, expected_output="Ada 37\n3\n")
+
+    def test_invalid_partial_move_reads_rejected_by_both(self) -> None:
+        cases = [
+            "struct Record { name: String, age: i32 } fn main() { let record = Record { name: String::from(\"Ada\"), age: 37 }; let _name = record.name; println!(\"{}\", record.name); }",
+            "struct Record { name: String, age: i32 } fn main() { let record = Record { name: String::from(\"Ada\"), age: 37 }; let _name = record.name; let _whole = record; }",
+        ]
+        for src in cases:
+            with self.subTest(src=src):
+                self._assert_both_reject(src, "E0382")
+
+    def test_valid_drop_order_on_early_exits(self) -> None:
+        src = """
+struct Guard { id: i32 }
+impl Drop for Guard {
+    fn drop(&mut self) { println!("drop {}", self.id); }
+}
+
+fn return_early() {
+    let _outer = Guard { id: 1 };
+    let _inner = Guard { id: 2 };
+    return;
+}
+
+fn try_exit() -> Result<i32, i32> {
+    let _outer = Guard { id: 3 };
+    let _inner = Guard { id: 4 };
+    let value: Result<i32, i32> = Err(5);
+    let result = value?;
+    Ok(result)
+}
+
+fn main() {
+    return_early();
+    match try_exit() {
+        Ok(_) => println!("unexpected success"),
+        Err(value) => println!("err {}", value),
+    }
+
+    loop {
+        let _loop_guard = Guard { id: 6 };
+        break;
+    }
+
+    let caught = std::panic::catch_unwind(|| {
+        let _outer = Guard { id: 7 };
+        let _inner = Guard { id: 8 };
+        panic!("expected");
+    });
+    println!("caught={}", caught.is_err());
+}
+"""
+        self._assert_3way_valid(
+            src,
+            expected_output=(
+                "drop 2\ndrop 1\ndrop 4\ndrop 3\nerr 5\n"
+                "drop 6\ndrop 8\ndrop 7\ncaught=true\n"
+            ),
+        )
+
+    def test_valid_async_reference_survives_await(self) -> None:
+        src = """
+async fn yield_now() {}
+
+async fn read_after_yield(value: &i32) -> i32 {
+    yield_now().await;
+    *value
+}
+
+fn main() {
+    let value = 42;
+    let future = read_after_yield(&value);
+    drop(future);
+    println!("future created");
+}
+"""
+        self._assert_3way_valid(src, expected_output="future created\n")
+
+    def test_optimizer_levels_match_rustc_for_control_flow(self) -> None:
+        src = """
+fn main() {
+    let mut total = 0;
+    let mut i = 0;
+    loop {
+        i += 1;
+        if i % 3 == 0 { continue; }
+        total += i * 2;
+        if total > 80 { break; }
+    }
+    let result = if total > 0 { total + 1 } else { 0 };
+    println!("{} {}", i, result);
+}
+"""
+        ok_rs, out_rs, rc_rs, err_rs = self._run_rustc(src)
+        self.assertTrue(ok_rs, f"rustc failed to compile valid program:\n{err_rs}")
+
+        for level in (0, 2):
+            with self.subTest(opt_level=level):
+                driver = CompilerDriver(opt_level=level)
+                res_vm, out_vm, rc_vm = driver.run_interp(src)
+                res_c, out_c, rc_c = driver.run_native(src)
+                self.assertFalse(res_vm.diagnostics.has_errors, res_vm.diagnostics.format_all())
+                self.assertFalse(res_c.diagnostics.has_errors, res_c.diagnostics.format_all())
+                self.assertEqual((out_vm, rc_vm), (out_rs, rc_rs))
+                self.assertEqual((out_c, rc_c), (out_rs, rc_rs))
 
     def test_invalid_programs_rejected_by_both(self) -> None:
         cases = [

@@ -1089,6 +1089,10 @@ class IRLowerer:
                 t = self._new_temp(ty)
                 self._emit(IRAddrOf(t, vname, expr.mutable, ty))
                 return t
+            if isinstance(expr.operand, DerefExpr) and isinstance(
+                self._expr_ty(expr.operand.operand), RefType
+            ):
+                return self._lower_expr(expr.operand.operand)
             val = self._lower_expr(expr.operand)
             return val
 

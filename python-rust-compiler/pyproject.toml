@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "py-rust"
+version = "1.0.0"
+description = "A Rust compiler reimplementation written in Python"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+py-rust = "py_rust.compiler.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["py_rust*"]

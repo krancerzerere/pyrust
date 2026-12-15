@@ -2,6 +2,7 @@
 
 **py-rust** is a Rust compiler reimplementation written in Python. It implements the main stages of a compiler: lexing, parsing, name resolution, type checking, borrow and lifetime checking, CFG IR lowering, optimization, and execution through a pure-Python interpreter or generated C99.
 
+![PyRust - Python Powered Rust Compiler](docs/images/pyrust-logo.png)
 The implementation is in [`python-rust-compiler`](python-rust-compiler).
 
 ## Features
@@ -55,7 +56,7 @@ python -m py_rust build examples\fibonacci.rs --emit-ir
 python -m py_rust build examples\fibonacci.rs --emit-c
 ```
 
-For a complete command reference, see [`python-rust-compiler/README.md`](python-rust-compiler/README.md).
+For more examples and command details, see the [language guide](python-rust-compiler/docs/GUIDE.md).
 
 ## Tests
 

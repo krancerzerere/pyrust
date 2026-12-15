@@ -152,6 +152,7 @@ python -m py_rust run examples\hello.rs
 python -m py_rust run examples\hello.rs --interp
 ```
 
+<<<<<<< HEAD
 ## CLI Reference
 
 | Command | Purpose |
@@ -206,6 +207,9 @@ py-rust playground --cli
 ```
 
 REPL commands include `:help`, `:clear`, `:ir`, and `:quit`.
+=======
+For more examples and command details, see the [language guide](python-rust-compiler/docs/GUIDE.md).
+>>>>>>> origin/main
 
 ## Tests
 
